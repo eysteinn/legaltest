@@ -1,0 +1,462 @@
+# High-Level Design: Similar Cases Finder (MVP)
+
+**Product codename:** Legal-similar-cases-mvp  
+**Platform:** SaaS (web, subscription) — responsive browser experience on desktop and mobile  
+**Backend API:** **Go** — HTTP/JSON service for auth, matters, search orchestration, integrations (CourtListener, embeddings, LLM), and webhooks (e.g. billing).  
+**Application database:** **PostgreSQL 16** — stores operational data (accounts, matters, match results, etc.) accessed through the API (**§13**); dev and deploy wiring in **§21**.  
+**Positioning:** Describe a landlord-tenant problem in plain English and get similar cases, legal risk flags, defenses, and state-specific next steps.
+
+This document describes an **information and workflow** product. It is **not** legal advice.
+
+---
+
+## 1. Product concept
+
+A subscription SaaS web app lets a landlord, small property manager, or tenant describe a housing-related legal situation in plain English and receive:
+
+- Similar court cases  
+- A short risk summary  
+- State-specific procedural guidance  
+- A checklist of documents and next steps  
+
+The value is triage, relevance, and procedural guidance—not outcome prediction or automated representation.
+
+---
+
+## 2. Dual-sided wedge (not generic)
+
+The product is **two-sided from day one**: same retrieval engine and corpus, **not** identical UX for every feature.
+
+### 2.1 First-step role selection
+
+One early question shapes checklists, warnings, and framing:
+
+- **I am a landlord or property manager**  
+- **I am a tenant**
+
+Use the **same case set** for both; **different outputs** from shared retrieval.
+
+| Mode | Emphasis |
+|------|----------|
+| **Landlord / property manager** | Compliance, notice sufficiency, filing risk, documentation gaps, retaliation and fair housing exposure |
+| **Tenant** | Possible defenses, rights, deadlines, evidence preservation, legal-aid escalation |
+
+Do not try to make landlord and tenant experiences symmetric in every screen. One backend, one corpus, one product—two useful experiences.
+
+### 2.2 Initial vertical: narrow, repeatable, high-risk workflows
+
+Target landlord-tenant dispute types:
+
+- Eviction  
+- Nonpayment  
+- Lease violation  
+- Habitability complaints  
+- Retaliation risk  
+- Security deposit disputes  
+
+**Marketing** can still start with one narrow story (e.g. eviction, repairs/habitability, retaliation, or security deposits) while the product supports the broader wedge.
+
+### 2.3 Initial geography: three states (MVP scope)
+
+Start with:
+
+- **Texas**  
+- **Florida**  
+- **California**  
+
+**Rationale:** High rental volume, heavy dispute volume, recurring fact patterns on **both** sides, and enough interstate legal variation to prove state-filtering matters.
+
+**Founder recommendation for fastest ship:** Phase 1 may narrow to **Texas only** + housing disputes + web SaaS + subscription + role-based results—then expand states in later phases (see build plan).
+
+---
+
+## 3. Target customers
+
+**Primary**
+
+- Independent landlords (roughly 1–50 units)  
+- Small property managers  
+- Tenants facing eviction, repairs, deposits, or retaliation  
+
+**Secondary**
+
+- Property management assistants  
+- Leasing managers  
+- Tenant advocates  
+- Eviction support services  
+
+---
+
+## 4. Core user problem
+
+Today, landlords and tenants often:
+
+- Search the web randomly  
+- Involve a lawyer too late  
+- Use generic AI chatbots  
+- Rely on incomplete local knowledge  
+
+That leads to poor notice handling, documentation mistakes, avoidable retaliation or fair housing exposure, missed defenses or rights, wasted legal spend, and bad escalation.
+
+---
+
+## 5. MVP promise
+
+From a plain-English description, users get:
+
+- The closest **similar cases**  
+- Whether those cases are **binding or persuasive** in context  
+- **Major legal risks** suggested by the facts  
+- **Procedural items** to verify before acting  
+- A **plain-language action checklist**  
+- **Likely arguments or defenses** each side might raise (framed by role)  
+
+**Explicitly out of scope for v1:** Win/loss probability and outcome prediction (see section 9).
+
+---
+
+## 6. Example input
+
+> Tenant has not paid rent in 2 months. We posted a notice. Tenant says the unit has mold and says the nonpayment is because we ignored repairs. We are in Texas and want to know whether filing eviction now creates retaliation risk.
+
+---
+
+## 7. Example output (illustrative)
+
+### Similar cases
+
+- **Case A** — Texas appellate court, 2021: Similar because tenant raised habitability complaints before eviction filing.  
+- **Case B** — Texas appellate matter, 2018: Similar because landlord relied on notice and rent ledger but repairs were disputed.  
+- **Case C** — Persuasive only, another state: Similar fact pattern but not binding in Texas.  
+
+### Risk flags
+
+**Landlord-oriented view**
+
+- Retaliation defense risk: medium  
+- Documentation gap: high  
+- Notice sufficiency: needs review  
+
+**Tenant-oriented view**
+
+- Possible retaliation defense: medium  
+- Evidence gap on repair requests: high  
+- Rent withholding risk: needs state-law review  
+
+### What matters most
+
+Date of complaint vs. date of notice; written repair requests; inspection records; rent ledger accuracy; lease clauses; photos, messages, and timelines.
+
+### Suggested next steps (non-advice checklist)
+
+**Landlord mode:** Confirm applicable notice period in Texas; gather written maintenance history; confirm whether repair requests were formally received; avoid messages that imply punishment for complaining; consider local counsel before filing if repair records are weak.
+
+**Tenant mode:** Gather written repair requests and photos; preserve texts, emails, and notices; verify whether state law allows rent-withholding or repair remedies; document timeline of complaint and notice; seek legal aid or tenant-defense help before court deadlines.
+
+---
+
+## 8. MVP feature set
+
+### A. Narrative intake
+
+- Role: landlord/property manager or tenant  
+- State  
+- Property type  
+- Dispute type  
+- Free-text description  
+- Optional uploads: **later**, not v1  
+
+### B. Similar-case retrieval
+
+Return **3–7** cases ranked using factors including:
+
+- Same state  
+- Same issue category  
+- Factual overlap  
+- Court level  
+- Recency  
+- Precedential weight  
+
+### C. Plain-language explanation (per case)
+
+- Short summary (about 2–4 sentences)  
+- Why it matched  
+- What differs  
+- Binding vs. persuasive label  
+
+### D. Risk panel
+
+Structured indicators, e.g.:
+
+- Eviction risk  
+- Retaliation risk  
+- Documentation weakness  
+- Procedural uncertainty  
+- Fair housing sensitivity  
+- Defense-strength style indicators where appropriate for tenant-facing flows  
+
+### E. Action checklist
+
+Practical tasks—not legal advice:
+
+- Documents to gather  
+- Timing issues to verify  
+- Lawyer or legal-aid escalation triggers  
+- Communication cautions  
+- Role-specific next steps  
+
+### F. Saved matters
+
+Save a situation and revisit it.
+
+---
+
+## 9. Out of scope for v1
+
+- Outcome prediction  
+- Automated legal advice (beyond informational summaries)  
+- Full legal memo generation  
+- Document filing  
+- Court-form automation  
+- All 50 states  
+- Lawyer marketplace  
+- OCR-heavy intake  
+- Native iOS/Android apps (v1 is responsive web)  
+- Negotiation bots that communicate with the other party  
+
+---
+
+## 10. Data strategy
+
+| Source | Role |
+|--------|------|
+| **CourtListener bulk files** | **Phase 1 (shipped):** only source for indexing and search — no CourtListener REST API in the MVP pipeline |
+| **CAP (Caselaw Access Project) bulk data** | Broader corpus and reduced long-term platform dependency in later phases |
+
+Local reference downloads (schema, loader scripts, doc snapshots, CAP sample XML) and canonical URLs are listed in `data/sources/manifest.txt`.
+
+### 10.1 CourtListener bulk files (MVP minimum)
+
+Bulk data lives under `bulk-data/` on [CourtListener storage](https://storage.courtlistener.com/bulk-data/) (same bucket prefix as in `manifest.txt`). Use **one snapshot date** `YYYY-MM-DD` for every file so joins stay consistent.
+
+**Required for a minimal indexed corpus** (matches §12 `Case` fields: opinion text, court, dates via cluster, etc.):
+
+| File | Role |
+|------|------|
+| `opinions-YYYY-MM-DD.csv.bz2` | Opinion text, ids; primary search payload |
+| `opinion-clusters-YYYY-MM-DD.csv.bz2` | Cluster metadata; join opinions → clusters → dockets |
+| `courts-YYYY-MM-DD.csv.bz2` | Court ids → short names and Texas (and Texas federal) filter |
+| `dockets-YYYY-MM-DD.csv.bz2` | Join cluster → `court_id` for geographic filtering (required for Texas subset in the implemented ingest) |
+
+**Optional (same date):**
+
+| File | Role |
+|------|------|
+| `citations-YYYY-MM-DD.csv.bz2` | Citation edges for authority/ranking signals |
+| `citation-map-YYYY-MM-DD.csv.bz2` | Large; only if the pipeline needs the map layer |
+| `schema-YYYY-MM-DD.sql` | PostgreSQL DDL matching that snapshot’s CSV columns |
+| `load-bulk-data-YYYY-MM-DD.sh` | Upstream reference loader script |
+
+**Out of scope for MVP indexing:** `oral-arguments-*`, `people-db-*`, financial disclosures, FJC, `parentheticals-*`, etc.
+
+**Ingest notes:** The opinion dump is national; **subset at ingest** (Texas courts via `courts` + `dockets` join) rather than expecting a pre-split file. **Ingest streams** `.csv.bz2` files (streaming bzip2 decompress + CSV row-by-row) so large archives are not fully decompressed in memory. **Project** CSV columns to what the indexer stores. In public listings, **`court-appeals-to-*.csv.bz2`** has often been a minimal/placeholder object; do not rely on it for appellate graphs until validated for your snapshot.
+
+---
+
+## 11. Retrieval architecture
+
+**Phase 1 (implemented):** **Postgres full-text search (FTS)** over the ingested corpus plus **OpenAI (ChatGPT)** for query-term expansion before FTS and for risk/checklist/case blurbs — **no vector embeddings** in Phase 1 (optional later).
+
+Later phases may add hybrid lexical + dense retrieval and citation-graph boosts; the product still avoids outcome prediction.
+
+### 11.1 Pipeline (conceptual)
+
+1. User enters narrative.  
+2. System uses matter metadata (state, issue type, role) and optional factor extraction.  
+3. **OpenAI** expands the narrative into search terms; **Postgres FTS** retrieves candidates; **reranking** applies heuristics (recency, keyword overlap, precedential hints).  
+4. **OpenAI** produces summaries, risk panel, and checklist (with guardrails).  
+
+### 11.2 Ranking weights (starting point)
+
+| Factor | Weight |
+|--------|--------|
+| Jurisdiction match | 30% |
+| Issue match | 20% |
+| Factual similarity | 20% |
+| Court level / precedential strength | 15% |
+| Recency | 5% |
+| Citation strength / authority signal | 10% |
+
+Tune in implementation; these are MVP guidance numbers.
+
+---
+
+## 12. Minimal data model
+
+The following is the **logical** model implemented in **PostgreSQL** in the Go service (schema and migrations live with `services/api`).
+
+**Case**
+
+- `case_id`  
+- `case_name`  
+- `court`  
+- `state`  
+- `date`  
+- `citation`  
+- `opinion_text`  
+- `precedential_level`  
+- `issue_tags`  
+- `summary`  
+
+**QueryMatter**
+
+- `matter_id`  
+- `user_id`  
+- `state`  
+- `property_type`  
+- `issue_type`  
+- `narrative`  
+- `extracted_facts_json`  
+- `created_at`  
+
+**MatchResult**
+
+- `matter_id`  
+- `case_id`  
+- `similarity_score`  
+- `match_reasons`  
+- `binding_status`  
+- `generated_summary`  
+
+---
+
+## 13. Backend API (Go)
+
+The **MVP backend is implemented in Go**: a single service (or small set of Go services) exposing REST-style **HTTP + JSON** consumed by the responsive web app.
+
+**Responsibilities**
+
+- **Phase 1 auth:** anonymous matters only (UUID `matter_id`; no accounts or sessions). Later: authentication and session (or token) handling.  
+- CRUD for `QueryMatter` and saved matters; persistence for `MatchResult`  
+- **Persistence:** PostgreSQL via `DATABASE_URL` (see **§21** for dev/deploy wiring).  
+- Orchestration of the retrieval pipeline (section 11): OpenAI query expansion, Postgres FTS, reranking, OpenAI summaries and checklists  
+- **External clients (Phase 1):** **OpenAI** API only for LLM features — **no** CourtListener HTTP API, **no** embedding API in Phase 1; async jobs if needed for long-running search  
+
+**Implementation notes**
+
+- Keep retrieval, ranking, and LLM prompting behind clear package boundaries for testing and tuning.  
+- The web UI does not embed business rules that belong in the API; role and state are sent explicitly and enforced server-side where it affects results.  
+
+**Repository layout**
+
+- At the **repository root**, all **backend / service code** lives under **`/services/`** (for example `services/api/cmd/api` for the HTTP API and `services/api/cmd/ingest` for streaming bulk ingest; workers or other deployables as sibling directories under `services/` when needed).  
+
+---
+
+## 14. Web app user flow (SaaS)
+
+Primary views (responsive layout; same flows on phone and desktop):
+
+| View / route | Contents |
+|--------------|----------|
+| **Home / dashboard** | Start new case search; saved matters; subscription status; billing; choose role (if not fixed at account level) |
+| **Describe situation** | Role selector; state dropdown; issue type; text; submit |
+| **Results** | Top risk banner; similar-case cards; action checklist; side-specific cautions; save matter |
+| **Case detail** | Summary; why it matched; key facts; court and citation; binding/persuasive; “what helps landlord” vs “what helps tenant” framing |
+
+**Account model (typical for SaaS):** Sign up / sign in; organization or individual workspace optional later; API keys only if a future B2B API is offered (not required for MVP).
+
+---
+
+## 15. Monetization
+
+**Model:** Subscription (not one-off purchase). Consumer-friendly pricing given tenant inclusion.
+
+| Tier | Suggested price | Notes |
+|------|-----------------|--------|
+| **Free trial** | — | e.g. 3 searches |
+| **Basic** | ~$12/month | Limited monthly searches; saved matters; standard results; tenant or landlord mode |
+| **Pro** | ~$29/month | More searches; priority ranking; expanded explanations; side-by-side issue framing; export summary PDF (later) |
+
+---
+
+## 16. Trust and safety language
+
+Every results experience should clearly communicate:
+
+- Informational only; not legal advice  
+- Laws vary by jurisdiction  
+- Consult a licensed attorney for decisions or filings  
+
+**Product rules for v1**
+
+- Clear distinction between binding and persuasive cases  
+- Visible explanation of **why** a case matched  
+- No win/loss probability  
+
+---
+
+## 17. Success metrics
+
+**Product**
+
+- First search completion rate  
+- Time to first useful result  
+- Save rate  
+- Repeat weekly usage  
+- Paid conversion after trial  
+
+**Quality**
+
+- User-rated relevance of returned cases  
+- % of searches with at least one high-relevance match  
+- False-confidence reports  
+- Periodic lawyer-review agreement on sampled outputs  
+
+---
+
+## 18. MVP build plan
+
+| Phase | Duration (indicative) | Scope |
+|-------|------------------------|--------|
+| **Phase 1** | 4–6 weeks | Web SaaS MVP; **Go** HTTP API + frontend; **one state** (Texas recommended); one issue family: eviction + retaliation + habitability overlap; CourtListener-backed retrieval; manual prompt/ranking tuning |
+| **Phase 2** | 4–6 weeks | Add two more states (FL, CA); ingest CAP-derived corpus into own index; saved matters; subscription paywall; improved reranking |
+| **Phase 3** | TBD | Landlord-specific templates; document upload/extraction; lawyer escalation/referral workflow; exports and reporting |
+
+---
+
+## 19. Why this MVP is viable
+
+- Narrow enough to ship  
+- Clear paying user and recurring use case  
+- Accessible from any device via browser (responsive UI)  
+- Avoids the hardest promise: predicting outcomes  
+- Delivers value through triage, relevance, and procedural guidance  
+
+---
+
+## 20. One-line positioning
+
+Describe a landlord-tenant problem in plain English and get similar cases, legal risk flags, defenses, and state-specific next steps.
+
+---
+
+## 21. Docker Compose (dev and deploy)
+
+The repo includes two Compose files at the **repository root**:
+
+| File | Purpose |
+|------|---------|
+| `docker-compose.dev.yaml` | **Development:** **PostgreSQL 16** (host port **5432**, volume `postgres_data`), bind-mounted `services/api` (Go `go run`) and `web` (Vite on port 5173). The Vite dev server proxies `/v1` and `/health` to the API container (`VITE_DEV_API_ORIGIN=http://api:8080`). API is also on host port **8080**. The API receives `DATABASE_URL` pointing at the `db` service. |
+| `docker-compose.deploy.yaml` | **Deploy:** production images — **PostgreSQL 16** (internal only, volume `postgres_data`), API (`services/api/Dockerfile`, distroless) and static UI behind nginx (`web/Dockerfile`). Nginx proxies `/v1` and `/health` to the API on the Compose network so the browser uses a **single origin** on port **80**. The API and Postgres are not published to the host by default (only `expose`). The API receives `DATABASE_URL` pointing at the `db` service. |
+
+Supporting files: `services/api/Dockerfile`, `services/api/Dockerfile.dev`, `web/Dockerfile`, `web/nginx.conf`.
+
+**Commands:** `docker compose -f docker-compose.dev.yaml up --build` and `docker compose -f docker-compose.deploy.yaml up --build -d`.
+
+---
+
+## Document control
+
+- **Audience:** Founders, product, engineering, legal/compliance review  
+- **Status:** MVP design baseline; weights, phases, and pricing are planning assumptions until validated  
