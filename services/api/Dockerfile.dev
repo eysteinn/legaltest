@@ -1,0 +1,10 @@
+# Dev: hot-ish iteration with bind-mounted source (see docker-compose.dev.yaml)
+FROM golang:1.24-bookworm
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+ENV CGO_ENABLED=0
+EXPOSE 8080
+CMD ["go", "run", "./cmd/api"]

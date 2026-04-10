@@ -1,0 +1,30 @@
+# Go
+services/api/bin/
+*.exe
+*.test
+*.out
+
+# Node / frontend
+web/node_modules/
+web/dist/
+*.local
+
+# Env
+.env
+.env.*
+!.env.example
+
+# Local bulk corpus / large extracts (reference snapshots live under data/sources/)
+data/corpus/
+
+# CourtListener bulk downloads (use manifest + ingest; do not commit multi-GB snapshots)
+data/sources/courtlistener/*.csv
+data/sources/courtlistener/*.csv.bz2
+data/sources/courtlistener/*.crdownload
+
+# IDE / OS
+.cursor/
+.idea/
+.vscode/
+*.swp
+.DS_Store
