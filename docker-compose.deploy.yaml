@@ -1,0 +1,52 @@
+# Deploy: built static UI (nginx) + API + Postgres on an internal network; only nginx is published.
+# Usage: docker compose -f docker-compose.deploy.yaml up --build -d
+#
+# App: http://localhost:80  (nginx serves the SPA and proxies /v1 and /health to the API)
+# Optional: set POSTGRES_PASSWORD in the environment or a .env file (default: legal).
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: legal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-legal}
+      POSTGRES_DB: legal
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    expose:
+      - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U legal -d legal"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    image: legal-api:prod
+    build:
+      context: ./services/api
+      dockerfile: Dockerfile
+    expose:
+      - "8080"
+    environment:
+      ENV: production
+      PORT: "8080"
+      DATABASE_URL: postgres://legal:${POSTGRES_PASSWORD:-legal}@db:5432/legal
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    image: legal-web:prod
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    ports:
+      - "80:80"
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
