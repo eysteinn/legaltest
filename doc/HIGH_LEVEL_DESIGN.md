@@ -259,11 +259,11 @@ Bulk data lives under `bulk-data/` on [CourtListener storage](https://storage.co
 
 **Out of scope for MVP indexing:** `oral-arguments-*`, `people-db-*`, financial disclosures, FJC, `parentheticals-*`, etc.
 
-**Ingest notes:** The opinion dump is national; **subset at ingest** (TX / FL / CA courts via `courts` + `dockets` join) rather than expecting a pre-split file. **Ingest streams** `.csv.bz2` files (streaming bzip2 decompress + CSV row-by-row) so large archives are not fully decompressed in memory. The **`cmd/ingest`** CLI logs each phase and periodic row/batch progress to **stderr**, including **compressed** bytes read versus the on-disk `.bz2` size (SIGINT cancels between row intervals). **Project** CSV columns to what the indexer stores. In public listings, **`court-appeals-to-*.csv.bz2`** has often been a minimal/placeholder object; do not rely on it for appellate graphs until validated for your snapshot.
+**Ingest notes:** The opinion dump is national; **subset at ingest** (TX / FL / CA courts via `courts` + `dockets` join) rather than expecting a pre-split file. **Ingest streams** `.csv.bz2` files (streaming bzip2 decompress + CSV row-by-row) so large archives are not fully decompressed in memory. The **`cmd/ingest`** CLI logs each phase and periodic row/batch progress to **stderr**, including **compressed** bytes read versus the on-disk `.bz2` size (SIGINT cancels between row intervals). **Project** CSV columns to what the indexer stores. **Opinion body** for `corpus_opinions.plain_text` uses the CSV `plain_text` column when it is non-empty after trim; otherwise ingest **derives** plain text from markup in fixed order: `html_with_citations`, `html`, `html_columbia`, `html_lawbox`, `html_anon_2020`, then `xml_harvard` (HTML and XML are reduced to visible text for indexing). **Rows with no usable body** after that chain are **skipped** (not upserted), since Phase 1 FTS only indexes `plain_text`. In public listings, **`court-appeals-to-*.csv.bz2`** has often been a minimal/placeholder object; do not rely on it for appellate graphs until validated for your snapshot.
 
 **Merge vs replace:** By default, ingest **upserts** each opinion row (`INSERT … ON CONFLICT (id) DO UPDATE`), recording **`source_snapshot`** (from the `opinions-YYYY-MM-DD.csv.bz2` filename) and **`ingested_at`**. A second snapshot run can **add** new ids and **refresh** overlapping rows without deleting unrelated opinions already loaded. **`--replace-all`** truncates `corpus_opinions` and `match_results` first (full replace for a clean slate or re-ingesting the same dump).
 
-**Corpus:** After schema migration, `corpus_opinions` is **empty** until **bulk ingest** loads the Texas / Florida / California CourtListener subset (default: merge/upsert; optional truncate when using **`--replace-all`**). Each row stores **`us_state`** (`TX`, `FL`, or `CA`) for retrieval scoped to the user’s matter state.
+**Corpus:** After schema migration, `corpus_opinions` is **empty** until **bulk ingest** loads the Texas / Florida / California CourtListener subset (default: merge/upsert; optional truncate when using **`--replace-all`**). Each row stores **`plain_text`** (source column or derived from HTML/XML as above) and **`us_state`** (`TX`, `FL`, or `CA`) for retrieval scoped to the user’s matter state.
 
 ### 10.2 Starting test dataset (canonical snapshot)
 
@@ -297,7 +297,43 @@ Later phases may add hybrid lexical + dense retrieval and citation-graph boosts;
 3. **OpenAI** expands the narrative into search terms (deterministic fallback when no API key); **Postgres FTS** retrieves candidates using **tiered queries** — full `websearch_to_tsquery`, an OR-style rewrite of significant words (so long narratives are not treated as one giant AND), `issue_type`, then a broad landlord–tenant OR query, then `plainto_tsquery` fallbacks — so sparse corpora still return hits when possible. **Reranking** applies heuristics (recency, keyword overlap, precedential hints).  
 4. **OpenAI** produces summaries, risk panel, and checklist (with guardrails).  
 
-### 11.2 Ranking weights (starting point)
+### 11.2 OpenAI integration: flow and payloads
+
+**Where it lives (implementation):** `services/api/internal/llm` (`openai.go`, `schema_enriched.go`); orchestration in `services/api/internal/search` (`RunSearch`).
+
+**Configuration:** `OPENAI_API_KEY` enables live calls. `OPENAI_MODEL` selects the chat model (default **`gpt-4o-mini`** if unset). Without a key, query expansion uses a **local lexical fallback** (`FallbackTerms`); enrichment returns **placeholder** risk text and per-match blurbs so the API and UI still work.
+
+**Transport:** Both features use the **OpenAI Chat Completions** API with **`response_format`: JSON Schema (strict structured outputs)** — not tool/function calling. Requests set a generous **`max_completion_tokens`** (8192) so reasoning-style models do not return empty content under a tight cap.
+
+#### End-to-end order inside a search run
+
+1. Load the **matter** (narrative, issue type, state, role, etc.).
+2. **First model call — query expansion:** send **issue type** and **narrative**; receive a single `search_terms` string. The service **truncates** expanded terms to **800 characters** before FTS.
+3. **Postgres FTS** (tiered queries as in §11.1), **rerank**, keep top **7** opinions, persist `match_results`, build **candidate rows** for the second call.
+4. **Second model call — enrichment** (skipped when there are zero FTS hits; the API still returns a static informational panel): send **narrative**, **matter role**, and one **candidate** object per retained opinion. Each candidate includes: **opinion id**, **case name**, **court** (short name), **date**, **citation**, a **plain-text excerpt** (trimmed to ~600 characters for the prompt), and a **binding hint** label derived from precedential status / court tier (informational for the model only).
+5. Parse the structured reply; **merge** `match_summaries` into match rows and **UPDATE** `match_results.generated_summary` where present.
+
+#### First call: search-term expansion
+
+| Role | Content |
+|------|---------|
+| **system** | Short instruction to fill `search_terms` for the schema. |
+| **user** | Template text: issue type, user description, and instructions to produce landlord–tenant-oriented FTS keywords (~40 words), **no invented facts**. |
+
+**Response schema name:** `expand_search_terms`. **Shape:** `{"search_terms": "<single line, space-separated keywords/phrases>"}`.
+
+#### Second call: risk panel and per-opinion blurbs
+
+| Role | Content |
+|------|---------|
+| **system** | Legal-**information** assistant framing: not legal advice; fill the schema from the user JSON; **one** `match_summaries` array entry per input candidate; neutral language; no outcome predictions. |
+| **user** | **JSON object** (stringified) with: **`narrative`**, **`role`** (string enum from the matter), **`candidates`** (array of the fields above). |
+
+**Response schema name:** `enriched_search`. **Shape:** `risk_summary` (string), `checklist` (string array), `disclaimers` (string array), `match_summaries` (array of `{ "opinion_id": "<decimal string matching input>", "summary": "..." }`). The API maps that array into a keyed object for the HTTP response. **Why an array:** strict JSON Schema mode does not allow open-ended map keys; an array of `{opinion_id, summary}` preserves one row per candidate.
+
+**Data not sent to OpenAI in these calls:** full opinion text from the database (only the **short excerpt** per candidate), user account data (Phase 1 matters are anonymous UUIDs), and API keys (auth is client-side only on the server).
+
+### 11.3 Ranking weights (starting point)
 
 | Factor | Weight |
 |--------|--------|
@@ -361,12 +397,12 @@ The **MVP backend is implemented in Go**: a single service (or small set of Go s
 - **Phase 1 auth:** anonymous matters only (UUID `matter_id`; no accounts or sessions). Later: authentication and session (or token) handling.  
 - Create and read `QueryMatter`; persist `MatchResult` rows per search; **saved matters in the web UI** use **browser `localStorage` only** (not server-side accounts).  
 - **Persistence:** PostgreSQL via `DATABASE_URL` (see **§21** for dev/deploy wiring).  
-- Orchestration of the retrieval pipeline (section 11): OpenAI query expansion, Postgres FTS, reranking, OpenAI summaries and checklists  
+- Orchestration of the retrieval pipeline (section 11): OpenAI query expansion, Postgres FTS, reranking, OpenAI summaries and checklists (request shape and call order: **§11.2**).  
 - **External clients (Phase 1):** **OpenAI** API only for LLM features — **no** CourtListener HTTP API, **no** embedding API in Phase 1; async jobs if needed for long-running search  
 
 **Implementation notes**
 
-- Keep retrieval, ranking, and LLM prompting behind clear package boundaries for testing and tuning.  
+- Keep retrieval, ranking, and LLM prompting behind clear package boundaries for testing and tuning; treat **§11.2** as the contract summary for what the backend sends to OpenAI.  
 - The web UI does not embed business rules that belong in the API; role and state are sent explicitly and enforced server-side where it affects results.  
 
 **Phase 1 HTTP surface (JSON)**
