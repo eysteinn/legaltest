@@ -134,7 +134,8 @@ Produce search terms that would match relevant landlord–tenant court opinions 
 			{Role: "system", Content: "You fill search_terms for the given schema."},
 			{Role: "user", Content: prompt},
 		},
-		MaxCompletionTokens: 256,
+		// Reasoning models count hidden/reasoning tokens toward the cap; a small limit yields empty content.
+		MaxCompletionTokens: 8192,
 		ResponseFormat: &openai.ChatCompletionResponseFormat{
 			Type: openai.ChatCompletionResponseFormatTypeJSONSchema,
 			JSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
@@ -150,7 +151,15 @@ Produce search terms that would match relevant landlord–tenant court opinions 
 	if len(resp.Choices) == 0 {
 		return "", errors.New("openai: empty completion")
 	}
-	raw := strings.TrimSpace(resp.Choices[0].Message.Content)
+	choice := resp.Choices[0]
+	raw := strings.TrimSpace(choice.Message.Content)
+	if refusal := strings.TrimSpace(choice.Message.Refusal); raw == "" && refusal != "" {
+		return "", fmt.Errorf("openai refusal on query expansion: %s", refusal)
+	}
+	if raw == "" {
+		log.Printf("llm: WARNING: query expansion empty content (finish_reason=%s); using FallbackTerms", choice.FinishReason)
+		return FallbackTerms(narrative, issueType), nil
+	}
 	var parsed struct {
 		SearchTerms string `json:"search_terms"`
 	}
@@ -159,9 +168,21 @@ Produce search terms that would match relevant landlord–tenant court opinions 
 		payload = obj
 	}
 	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
-		return "", fmt.Errorf("parse expand search_terms json: %w", err)
+		const preview = 240
+		snippet := payload
+		if len(snippet) > preview {
+			snippet = snippet[:preview] + "…"
+		}
+		log.Printf("llm: WARNING: query expansion JSON parse failed (finish_reason=%s, len=%d): %v snippet=%q; using FallbackTerms",
+			choice.FinishReason, len(payload), err, snippet)
+		return FallbackTerms(narrative, issueType), nil
 	}
-	return strings.TrimSpace(parsed.SearchTerms), nil
+	out := strings.TrimSpace(parsed.SearchTerms)
+	if out == "" {
+		log.Print("llm: WARNING: query expansion returned empty search_terms; using FallbackTerms")
+		return FallbackTerms(narrative, issueType), nil
+	}
+	return out, nil
 }
 
 // Candidate is minimal case context sent to the model for enrichment.
@@ -175,7 +196,7 @@ type Candidate struct {
 	BindingHint string `json:"binding_hint"`
 }
 
-// EnrichedSearch is parsed JSON from the model for POST /v1/search response.
+// EnrichedSearch is the API shape for POST /v1/search (match_summaries as map).
 type EnrichedSearch struct {
 	RiskSummary    string            `json:"risk_summary"`
 	Checklist      []string          `json:"checklist"`
@@ -183,12 +204,42 @@ type EnrichedSearch struct {
 	MatchSummaries map[string]string `json:"match_summaries"` // opinion_id string -> short summary
 }
 
+// enrichedSearchWire matches the strict JSON schema from the model (array form for match_summaries).
+type enrichedSearchWire struct {
+	RiskSummary    string              `json:"risk_summary"`
+	Checklist      []string            `json:"checklist"`
+	Disclaimers    []string            `json:"disclaimers"`
+	MatchSummaries []enrichedMatchWire `json:"match_summaries"`
+}
+
+type enrichedMatchWire struct {
+	OpinionID string `json:"opinion_id"`
+	Summary   string `json:"summary"`
+}
+
+func wireToEnriched(w enrichedSearchWire) EnrichedSearch {
+	out := EnrichedSearch{
+		RiskSummary:    w.RiskSummary,
+		Checklist:      w.Checklist,
+		Disclaimers:    w.Disclaimers,
+		MatchSummaries: make(map[string]string, len(w.MatchSummaries)),
+	}
+	for _, row := range w.MatchSummaries {
+		key := strings.TrimSpace(row.OpinionID)
+		if key == "" {
+			continue
+		}
+		out.MatchSummaries[key] = strings.TrimSpace(row.Summary)
+	}
+	return out
+}
+
 // EnrichResults asks the model for risk panel, checklist, and per-case blurbs. bindingHint per row is informational only.
 func (c *Client) EnrichResults(ctx context.Context, narrative string, role matter.Role, candidates []Candidate) (*EnrichedSearch, error) {
 	if c.api == nil {
 		out := &EnrichedSearch{
-			RiskSummary:    "Relevance and risk depend on your specific facts and current Texas law. This tool is informational only.",
-			Checklist:      []string{"Gather notices and communications in chronological order.", "Verify dates and amounts.", "Consider consulting a licensed Texas attorney for your situation."},
+			RiskSummary:    "Relevance and risk depend on your specific facts and applicable law in your jurisdiction. This tool is informational only.",
+			Checklist:      []string{"Gather notices and communications in chronological order.", "Verify dates and amounts.", "Consider consulting a licensed attorney in your jurisdiction for your situation."},
 			Disclaimers:    []string{"Not legal advice.", "Laws vary by jurisdiction and change over time."},
 			MatchSummaries: map[string]string{},
 		}
@@ -207,7 +258,7 @@ func (c *Client) EnrichResults(ctx context.Context, narrative string, role matte
 		return nil, err
 	}
 	sys := `You are a legal information assistant for landlord–tenant disputes. You do not give legal advice.
-Fill the response schema using the user JSON. For match_summaries, use one entry per candidate opinion_id (decimal string keys only). Do not predict case outcomes; use neutral language.`
+Fill the response schema using the user JSON. For match_summaries, output one array element per candidate: {"opinion_id":"<decimal string>","summary":"..."}. Cover every candidate. Do not predict case outcomes; use neutral language.`
 
 	schema := enrichedSearchResponseSchema()
 	resp, err := c.api.CreateChatCompletion(ctx, openai.ChatCompletionRequest{
@@ -242,8 +293,8 @@ Fill the response schema using the user JSON. For match_summaries, use one entry
 	if obj := extractJSONObject(payload); obj != "" {
 		payload = obj
 	}
-	var out EnrichedSearch
-	if err := json.Unmarshal([]byte(payload), &out); err != nil {
+	var wire enrichedSearchWire
+	if err := json.Unmarshal([]byte(payload), &wire); err != nil {
 		if choice.FinishReason == openai.FinishReasonLength {
 			return nil, fmt.Errorf("parse enriched json: output truncated (finish_reason=length); raise MaxCompletionTokens or shorten candidates: %w", err)
 		}
@@ -254,8 +305,6 @@ Fill the response schema using the user JSON. For match_summaries, use one entry
 		}
 		return nil, fmt.Errorf("parse enriched json: %w (finish_reason=%s, content_len=%d, snippet=%q)", err, choice.FinishReason, len(raw), snippet)
 	}
-	if out.MatchSummaries == nil {
-		out.MatchSummaries = map[string]string{}
-	}
+	out := wireToEnriched(wire)
 	return &out, nil
 }

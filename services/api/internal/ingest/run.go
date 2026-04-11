@@ -526,10 +526,10 @@ func streamOpinions(ctx context.Context, dsn string, path string, clusterMeta ma
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	textCol, err := MustColumn(header, "plain_text")
-	if err != nil {
+	if _, err := MustColumn(header, "plain_text"); err != nil {
 		return 0, 0, 0, err
 	}
+	textCols := opinionTextColsFromHeader(header)
 
 	stagingCols := []string{
 		"id", "cluster_id", "court_id", "court_short_name", "case_name",
@@ -615,7 +615,14 @@ opinionLoop:
 			log.Printf("ingest: opinions: csv_rows_read=%d inserted_so_far=%d %s",
 				csvRowsRead, inserted, FmtCompressedProgress(bz.CompressedBytesRead(), bz.CompressedSize))
 		}
-		if len(rec) <= idCol || len(rec) <= clusterCol || len(rec) <= textCol {
+		minRec := textCols.maxIndex()
+		if idCol > minRec {
+			minRec = idCol
+		}
+		if clusterCol > minRec {
+			minRec = clusterCol
+		}
+		if len(rec) <= minRec {
 			continue
 		}
 		oid, err := strconv.ParseInt(strings.TrimSpace(rec[idCol]), 10, 64)
@@ -630,9 +637,9 @@ opinionLoop:
 		if !ok {
 			continue
 		}
-		text := rec[textCol]
-		if len(text) > 1_000_000 {
-			text = text[:1_000_000]
+		text, ok := opinionPlainTextForRow(rec, textCols)
+		if !ok {
+			continue
 		}
 
 		var od interface{}

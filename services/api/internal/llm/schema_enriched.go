@@ -18,7 +18,8 @@ func expandSearchTermsSchema() *jsonschema.Definition {
 }
 
 // enrichedSearchResponseSchema is the OpenAI Structured Outputs schema for EnrichResults.
-// match_summaries uses additionalProperties (dynamic opinion_id keys → string summaries).
+// match_summaries is an array of {opinion_id, summary} so strict mode can use additionalProperties:false
+// everywhere (OpenAI rejects dynamic-key maps with strict+json_schema).
 func enrichedSearchResponseSchema() *jsonschema.Definition {
 	return &jsonschema.Definition{
 		Type: jsonschema.Object,
@@ -38,10 +39,22 @@ func enrichedSearchResponseSchema() *jsonschema.Definition {
 				Items:       &jsonschema.Definition{Type: jsonschema.String},
 			},
 			"match_summaries": {
-				Type:        jsonschema.Object,
-				Description: "Keys are candidate opinion_id values as decimal strings; values are 2–3 sentence neutral summaries of possible relevance.",
-				AdditionalProperties: jsonschema.Definition{
-					Type: jsonschema.String,
+				Type:        jsonschema.Array,
+				Description: "One object per candidate opinion: opinion_id as decimal string, summary 2–3 neutral sentences.",
+				Items: &jsonschema.Definition{
+					Type: jsonschema.Object,
+					Properties: map[string]jsonschema.Definition{
+						"opinion_id": {
+							Type:        jsonschema.String,
+							Description: "Candidate opinion id as a decimal string, matching the input.",
+						},
+						"summary": {
+							Type:        jsonschema.String,
+							Description: "Neutral summary of possible relevance; not legal advice.",
+						},
+					},
+					Required:             []string{"opinion_id", "summary"},
+					AdditionalProperties: false,
 				},
 			},
 		},
