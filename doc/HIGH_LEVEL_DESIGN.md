@@ -294,7 +294,7 @@ Later phases may add hybrid lexical + dense retrieval and citation-graph boosts;
 
 1. User enters narrative.  
 2. System uses matter metadata (state, issue type, role) and optional factor extraction.  
-3. **OpenAI** expands the narrative into search terms (deterministic fallback when no API key); **Postgres FTS** retrieves candidates using **tiered queries** — full `websearch_to_tsquery`, an OR-style rewrite of significant words (so long narratives are not treated as one giant AND), `issue_type`, then a broad landlord–tenant OR query, then `plainto_tsquery` fallbacks — so sparse corpora still return hits when possible. **Reranking** applies heuristics (recency, keyword overlap, precedential hints).  
+3. **OpenAI** expands the narrative into search terms (deterministic fallback when no API key); **Postgres FTS** retrieves candidates using **tiered queries** — full `websearch_to_tsquery`, an OR-style rewrite of significant words (so long narratives are not treated as one giant AND), `issue_type`, then a broad landlord–tenant OR query, then `plainto_tsquery` fallbacks — so sparse corpora still return hits when possible. **Reranking** re-sorts FTS hits with a small **recency** boost and **keyword-stem overlap** between the matter and opinion text (details in **§11.3**). **Binding vs persuasive** labels for the UI and LLM are computed **after** sort from precedential metadata and court tier — they do **not** change rerank order today.  
 4. **OpenAI** produces summaries, risk panel, and checklist (with guardrails).  
 
 ### 11.2 OpenAI integration: flow and payloads
@@ -309,7 +309,7 @@ Later phases may add hybrid lexical + dense retrieval and citation-graph boosts;
 
 1. Load the **matter** (narrative, issue type, state, role, etc.).
 2. **First model call — query expansion:** send **issue type** and **narrative**; receive a single `search_terms` string. The service **truncates** expanded terms to **800 characters** before FTS.
-3. **Postgres FTS** (tiered queries as in §11.1), **rerank**, keep top **7** opinions, persist `match_results`, build **candidate rows** for the second call.
+3. **Postgres FTS** (tiered queries as in §11.1), **rerank** (§11.3), keep top **7** opinions, persist `match_results`, build **candidate rows** for the second call.
 4. **Second model call — enrichment** (skipped when there are zero FTS hits; the API still returns a static informational panel): send **narrative**, **matter role**, and one **candidate** object per retained opinion. Each candidate includes: **opinion id**, **case name**, **court** (short name), **date**, **citation**, a **plain-text excerpt** (trimmed to ~600 characters for the prompt), and a **binding hint** label derived from precedential status / court tier (informational for the model only).
 5. Parse the structured reply; **merge** `match_summaries` into match rows and **UPDATE** `match_results.generated_summary` where present.
 
@@ -333,7 +333,28 @@ Later phases may add hybrid lexical + dense retrieval and citation-graph boosts;
 
 **Data not sent to OpenAI in these calls:** full opinion text from the database (only the **short excerpt** per candidate), user account data (Phase 1 matters are anonymous UUIDs), and API keys (auth is client-side only on the server).
 
-### 11.3 Ranking weights (starting point)
+### 11.3 Reranking (Phase 1 implementation)
+
+**Where it lives:** `services/api/internal/search` — `rerank` in `service.go`, invoked from `RunSearch` after the first non-empty FTS result set and **before** truncating to the final shortlist.
+
+**Candidate pool:** Postgres returns up to **100** rows per successful FTS attempt (`maxCandidatesFTS`). There is **no** cross-query fusion across failed/successful tries — reranking runs on the rows from the **single** query variant that first returned hits.
+
+**Score (higher is better):** For each row, start from **`FTSScore`**, the `ts_rank_cd` value produced by the winning query (lexical relevance from the search vector).
+
+Add two **additive** boosts (same units as rank; not normalized to 100%):
+
+| Boost | Rule |
+|-------|------|
+| **Recency** | If `opinion_date` is present: add `0.05 × exp(−years_since_opinion / 15)` so newer opinions get a modest lift that decays over roughly a decade and a half. Future-dated rows are clamped to zero years. |
+| **Keyword overlap** | Lowercase **narrative + issue_type** and the first **2000** characters of the opinion **`plain_text`**. For each of a fixed stem list — `evict`, `retaliat`, `mold`, `repair`, `habit`, `rent`, `notice`, `deposit` — if **both** sides contain that substring, add **0.02**. Multiple stems can stack. |
+
+Sort **descending** by this total score. Then keep only the top **`topK` = 7** rows for persistence, LLM enrichment, and the API response.
+
+**Out of scope for this reranker:** explicit jurisdiction-weighting beyond what FTS already encodes, embedding similarity, citation-graph features, or learning-to-rank. **§11.4** is a **roadmap** weight mix — those percentages are **not** applied in code today.
+
+### 11.4 Ranking mix (roadmap / not encoded numerically)
+
+The table below is **product guidance** for a richer ranker later (jurisdiction, authority, citations). Phase 1 uses **§11.3** only.
 
 | Factor | Weight |
 |--------|--------|
@@ -344,7 +365,7 @@ Later phases may add hybrid lexical + dense retrieval and citation-graph boosts;
 | Recency | 5% |
 | Citation strength / authority signal | 10% |
 
-Tune in implementation; these are MVP guidance numbers.
+Tune when implementing a second-stage ranker; these are MVP guidance numbers, not current `rerank` weights.
 
 ---
 
@@ -397,7 +418,7 @@ The **MVP backend is implemented in Go**: a single service (or small set of Go s
 - **Phase 1 auth:** anonymous matters only (UUID `matter_id`; no accounts or sessions). Later: authentication and session (or token) handling.  
 - Create and read `QueryMatter`; persist `MatchResult` rows per search; **saved matters in the web UI** use **browser `localStorage` only** (not server-side accounts).  
 - **Persistence:** PostgreSQL via `DATABASE_URL` (see **§21** for dev/deploy wiring).  
-- Orchestration of the retrieval pipeline (section 11): OpenAI query expansion, Postgres FTS, reranking, OpenAI summaries and checklists (request shape and call order: **§11.2**).  
+- Orchestration of the retrieval pipeline (section 11): OpenAI query expansion, Postgres FTS, reranking (**§11.3**), OpenAI summaries and checklists (request shape and call order: **§11.2**).  
 - **External clients (Phase 1):** **OpenAI** API only for LLM features — **no** CourtListener HTTP API, **no** embedding API in Phase 1; async jobs if needed for long-running search  
 
 **Implementation notes**
