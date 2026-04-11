@@ -8,10 +8,10 @@ import (
 	"testing"
 )
 
-func TestCreateMatter_RejectsNonTexas(t *testing.T) {
+func TestCreateMatter_RejectsUnsupportedState(t *testing.T) {
 	h := &MatterHandlers{}
 	body := map[string]any{
-		"state": "CA", "issue_type": "eviction", "narrative": "test", "role": "tenant",
+		"state": "NY", "issue_type": "eviction", "narrative": "test", "role": "tenant",
 	}
 	b, _ := json.Marshal(body)
 	req := httptest.NewRequest(http.MethodPost, "/v1/matters", bytes.NewReader(b))

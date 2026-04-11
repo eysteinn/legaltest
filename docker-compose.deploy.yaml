@@ -24,8 +24,9 @@ services:
   api:
     image: legal-api:prod
     build:
-      context: ./services/api
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/api/Dockerfile
+    restart: unless-stopped
     expose:
       - "8080"
     environment:

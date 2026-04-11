@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eysteinn/legal/api/internal/jurisdiction"
 	"github.com/eysteinn/legal/api/internal/llm"
 	"github.com/eysteinn/legal/api/internal/matter"
 	"github.com/google/uuid"
@@ -39,6 +40,7 @@ type row struct {
 	Citation           sql.NullString
 	PrecedentialStatus sql.NullString
 	PlainText          string
+	USState            string
 	FTSScore           float64
 }
 
@@ -60,7 +62,7 @@ func (s *Service) RunSearch(ctx context.Context, matterID string) (expandedTerms
 		terms = terms[:800]
 	}
 	expandedTerms = terms
-	rows, err := s.ftSearch(ctx, terms)
+	rows, err := s.ftSearch(ctx, terms, m.IssueType, m.State)
 	if err != nil {
 		return expandedTerms, nil, nil, err
 	}
@@ -75,7 +77,7 @@ func (s *Service) RunSearch(ctx context.Context, matterID string) (expandedTerms
 	results := make([]matter.MatchResult, 0, len(rows))
 	for i, r := range rows {
 		binding := bindingLabel(r)
-		reasons := []string{"fts_rank", "texas_corpus", fmt.Sprintf("court:%s", r.CourtID)}
+		reasons := []string{"fts_rank", "indexed_corpus", fmt.Sprintf("court:%s", r.CourtID)}
 		q := `INSERT INTO match_results (matter_id, opinion_id, rank_score, match_reasons, binding_status)
 			VALUES ($1, $2, $3, $4, $5)`
 		_, err := s.DB.ExecContext(ctx, q, uid, r.ID, 1.0-float64(i)*0.01, reasons, binding)
@@ -89,6 +91,10 @@ func (s *Service) RunSearch(ctx context.Context, matterID string) (expandedTerms
 		cit := ""
 		if r.Citation.Valid {
 			cit = r.Citation.String
+		}
+		precStr := ""
+		if r.PrecedentialStatus.Valid {
+			precStr = r.PrecedentialStatus.String
 		}
 		excerpt := r.PlainText
 		if len(excerpt) > excerptLen {
@@ -104,12 +110,20 @@ func (s *Service) RunSearch(ctx context.Context, matterID string) (expandedTerms
 			BindingHint: binding,
 		})
 		results = append(results, matter.MatchResult{
-			MatterID:         matterID,
-			CaseID:           strconv.FormatInt(r.ID, 10),
-			SimilarityScore:  math.Max(0, 1.0-float64(i)*0.05),
-			MatchReasons:     reasons,
-			BindingStatus:    binding,
-			GeneratedSummary: "",
+			MatterID:          matterID,
+			CaseID:            strconv.FormatInt(r.ID, 10),
+			SimilarityScore:   math.Max(0, 1.0-float64(i)*0.05),
+			MatchReasons:      reasons,
+			BindingStatus:     binding,
+			GeneratedSummary:  "",
+			CaseName:          r.CaseName,
+			Court:             r.CourtShort,
+			CourtID:           r.CourtID,
+			Date:              dateStr,
+			Citation:          cit,
+			PrecedentialLevel: precStr,
+			OpinionExcerpt:    excerpt,
+			State:             r.USState,
 		})
 	}
 	var enrichedPanel *llm.EnrichedSearch
@@ -126,9 +140,29 @@ func (s *Service) RunSearch(ctx context.Context, matterID string) (expandedTerms
 				}
 			}
 		}
+		for i := range results {
+			if results[i].GeneratedSummary == "" {
+				continue
+			}
+			oid, perr := strconv.ParseInt(results[i].CaseID, 10, 64)
+			if perr != nil {
+				continue
+			}
+			_, _ = s.DB.ExecContext(ctx,
+				`UPDATE match_results SET generated_summary = $3 WHERE matter_id = $1 AND opinion_id = $2`,
+				uid, oid, results[i].GeneratedSummary)
+		}
 	} else {
 		enrichedPanel = &llm.EnrichedSearch{
-			Disclaimers: []string{"No matching opinions were found in the Texas subset. This is informational only, not legal advice."},
+			RiskSummary: fmt.Sprintf("No matching opinions were found in the indexed %s corpus for this search. Try broader wording, different issue keywords, or confirm bulk ingest has loaded CourtListener data into the database.", m.State),
+			Checklist: []string{
+				"Rephrase your narrative with terms like eviction, notice, rent, deposit, mold, repairs, or retaliation.",
+				"If you expected many cases, run cmd/ingest with your CourtListener bulk snapshot when ready.",
+				"Consult a licensed attorney in your state before taking court action.",
+			},
+			Disclaimers: []string{
+				"No matching opinions were found in the indexed subset for your state. This is informational only, not legal advice.",
+			},
 		}
 	}
 	return expandedTerms, results, enrichedPanel, nil
@@ -151,44 +185,122 @@ func (s *Service) loadMatter(ctx context.Context, id uuid.UUID) (matter.QueryMat
 	return m, nil
 }
 
-func (s *Service) ftSearch(ctx context.Context, terms string) ([]row, error) {
-	if strings.TrimSpace(terms) == "" {
-		terms = "eviction"
+// broadFTSWeb is a loose OR query so long AND-style user strings still retrieve corpus rows.
+const broadFTSWeb = "eviction OR tenant OR landlord OR rent OR notice OR mold OR deposit OR repair OR retaliation OR habitability OR lease OR possession OR forcible OR detainer OR security"
+
+func orWebFromTerms(terms string) string {
+	var picks []string
+	for _, w := range strings.Fields(terms) {
+		w = strings.Trim(strings.ToLower(w), ".,;:!?'\"()")
+		if len(w) < 3 {
+			continue
+		}
+		picks = append(picks, w)
+		if len(picks) >= 12 {
+			break
+		}
 	}
+	if len(picks) == 0 {
+		return "eviction"
+	}
+	return strings.Join(picks, " OR ")
+}
+
+func (s *Service) ftSearch(ctx context.Context, terms, issueType, matterState string) ([]row, error) {
+	t := strings.TrimSpace(terms)
+	if t == "" {
+		t = "eviction"
+	}
+	it := strings.TrimSpace(issueType)
+	if it == "" {
+		it = "eviction"
+	}
+
 	scan := func(rows *sql.Rows) ([]row, error) {
 		defer rows.Close()
 		var out []row
 		for rows.Next() {
 			var r row
-			if err := rows.Scan(&r.ID, &r.ClusterID, &r.CourtID, &r.CourtShort, &r.CaseName, &r.OpinionDate, &r.Citation, &r.PrecedentialStatus, &r.PlainText, &r.FTSScore); err != nil {
+			if err := rows.Scan(&r.ID, &r.ClusterID, &r.CourtID, &r.CourtShort, &r.CaseName, &r.OpinionDate, &r.Citation, &r.PrecedentialStatus, &r.PlainText, &r.USState, &r.FTSScore); err != nil {
 				return nil, err
 			}
 			out = append(out, r)
 		}
 		return out, rows.Err()
 	}
+
 	qWeb := `
-		SELECT id, cluster_id, court_id, COALESCE(court_short_name, ''), case_name, opinion_date, citation, precedential_status, plain_text,
-			ts_rank_cd(search_vector, websearch_to_tsquery('english', $1), 32) AS fts
-		FROM corpus_opinions
-		WHERE search_vector @@ websearch_to_tsquery('english', $1)
-		ORDER BY fts DESC
-		LIMIT $2`
-	rows, err := s.DB.QueryContext(ctx, qWeb, terms, maxCandidatesFTS)
-	if err != nil {
-		qPlain := `
-			SELECT id, cluster_id, court_id, COALESCE(court_short_name, ''), case_name, opinion_date, citation, precedential_status, plain_text,
-				ts_rank_cd(search_vector, plainto_tsquery('english', $1), 32) AS fts
-			FROM corpus_opinions
-			WHERE search_vector @@ plainto_tsquery('english', $1)
-			ORDER BY fts DESC
-			LIMIT $2`
-		rows, err = s.DB.QueryContext(ctx, qPlain, terms, maxCandidatesFTS)
+		SELECT co.id, co.cluster_id, co.court_id, COALESCE(co.court_short_name, ''), co.case_name, co.opinion_date, co.citation, co.precedential_status, co.plain_text, COALESCE(co.us_state, ''),
+			ts_rank_cd(cs.search_vector, websearch_to_tsquery('english', $1), 32) AS fts
+		FROM corpus_opinions co
+		JOIN corpus_search cs ON cs.opinion_id = co.id
+		WHERE cs.search_vector @@ websearch_to_tsquery('english', $1) AND co.us_state = $2
+		ORDER BY fts DESC NULLS LAST
+		LIMIT $3`
+	qPlain := `
+		SELECT co.id, co.cluster_id, co.court_id, COALESCE(co.court_short_name, ''), co.case_name, co.opinion_date, co.citation, co.precedential_status, co.plain_text, COALESCE(co.us_state, ''),
+			ts_rank_cd(cs.search_vector, plainto_tsquery('english', $1), 32) AS fts
+		FROM corpus_opinions co
+		JOIN corpus_search cs ON cs.opinion_id = co.id
+		WHERE cs.search_vector @@ plainto_tsquery('english', $1) AND co.us_state = $2
+		ORDER BY fts DESC NULLS LAST
+		LIMIT $3`
+
+	try := func(q, arg string) ([]row, error) {
+		rows, err := s.DB.QueryContext(ctx, q, arg, matterState, maxCandidatesFTS)
 		if err != nil {
-			return nil, fmt.Errorf("fts query: %w", err)
+			return nil, err
+		}
+		return scan(rows)
+	}
+
+	var firstErr error
+	anyQueryOK := false
+
+	webTries := []string{t, orWebFromTerms(t), it, "eviction", broadFTSWeb}
+	seen := map[string]struct{}{}
+	for _, q := range webTries {
+		if _, ok := seen[q]; ok {
+			continue
+		}
+		seen[q] = struct{}{}
+		out, err := try(qWeb, q)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		anyQueryOK = true
+		if len(out) > 0 {
+			return out, nil
 		}
 	}
-	return scan(rows)
+
+	plainTries := []string{t, it, "eviction"}
+	seen = map[string]struct{}{}
+	for _, q := range plainTries {
+		if _, ok := seen[q]; ok {
+			continue
+		}
+		seen[q] = struct{}{}
+		out, err := try(qPlain, q)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		anyQueryOK = true
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+
+	if !anyQueryOK && firstErr != nil {
+		return nil, fmt.Errorf("fts query: %w", firstErr)
+	}
+	return []row{}, nil
 }
 
 func rerank(in []row, m matter.QueryMatter) []row {
@@ -245,8 +357,7 @@ func bindingLabel(r row) string {
 	if strings.Contains(ps, "precedential") || strings.Contains(ps, "published") {
 		return "binding"
 	}
-	// Texas state appellate vs federal
-	if strings.HasPrefix(strings.ToLower(r.CourtID), "tex") {
+	if jurisdiction.IsStateHighCourtOrDCA(r.CourtID) {
 		return "binding"
 	}
 	return "persuasive"

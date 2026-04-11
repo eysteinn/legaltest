@@ -1,0 +1,9 @@
+# Used when building services/api/Dockerfile with context = repo root.
+.git
+.cursor
+data
+web
+doc
+*.md
+.env
+**/.env

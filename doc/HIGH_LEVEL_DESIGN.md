@@ -66,7 +66,7 @@ Start with:
 
 **Rationale:** High rental volume, heavy dispute volume, recurring fact patterns on **both** sides, and enough interstate legal variation to prove state-filtering matters.
 
-**Founder recommendation for fastest ship:** Phase 1 may narrow to **Texas only** + housing disputes + web SaaS + subscription + role-based results—then expand states in later phases (see build plan).
+**Implementation (Phase 1):** The indexed corpus and product flow cover **Texas, Florida, and California** (`TX` / `FL` / `CA`): ingest filters CourtListener courts to those states, `corpus_opinions.us_state` scopes search to the matter’s state, and the API accepts only those three state codes for matters.
 
 ---
 
@@ -245,8 +245,8 @@ Bulk data lives under `bulk-data/` on [CourtListener storage](https://storage.co
 |------|------|
 | `opinions-YYYY-MM-DD.csv.bz2` | Opinion text, ids; primary search payload |
 | `opinion-clusters-YYYY-MM-DD.csv.bz2` | Cluster metadata; join opinions → clusters → dockets |
-| `courts-YYYY-MM-DD.csv.bz2` | Court ids → short names and Texas (and Texas federal) filter |
-| `dockets-YYYY-MM-DD.csv.bz2` | Join cluster → `court_id` for geographic filtering (required for Texas subset in the implemented ingest) |
+| `courts-YYYY-MM-DD.csv.bz2` | Court ids → short names and TX / FL / CA filter |
+| `dockets-YYYY-MM-DD.csv.bz2` | Join cluster → `court_id` for geographic filtering (required for the three-state subset in the implemented ingest) |
 
 **Optional (same date):**
 
@@ -259,7 +259,28 @@ Bulk data lives under `bulk-data/` on [CourtListener storage](https://storage.co
 
 **Out of scope for MVP indexing:** `oral-arguments-*`, `people-db-*`, financial disclosures, FJC, `parentheticals-*`, etc.
 
-**Ingest notes:** The opinion dump is national; **subset at ingest** (Texas courts via `courts` + `dockets` join) rather than expecting a pre-split file. **Ingest streams** `.csv.bz2` files (streaming bzip2 decompress + CSV row-by-row) so large archives are not fully decompressed in memory. **Project** CSV columns to what the indexer stores. In public listings, **`court-appeals-to-*.csv.bz2`** has often been a minimal/placeholder object; do not rely on it for appellate graphs until validated for your snapshot.
+**Ingest notes:** The opinion dump is national; **subset at ingest** (TX / FL / CA courts via `courts` + `dockets` join) rather than expecting a pre-split file. **Ingest streams** `.csv.bz2` files (streaming bzip2 decompress + CSV row-by-row) so large archives are not fully decompressed in memory. The **`cmd/ingest`** CLI logs each phase and periodic row/batch progress to **stderr**, including **compressed** bytes read versus the on-disk `.bz2` size (SIGINT cancels between row intervals). **Project** CSV columns to what the indexer stores. In public listings, **`court-appeals-to-*.csv.bz2`** has often been a minimal/placeholder object; do not rely on it for appellate graphs until validated for your snapshot.
+
+**Merge vs replace:** By default, ingest **upserts** each opinion row (`INSERT … ON CONFLICT (id) DO UPDATE`), recording **`source_snapshot`** (from the `opinions-YYYY-MM-DD.csv.bz2` filename) and **`ingested_at`**. A second snapshot run can **add** new ids and **refresh** overlapping rows without deleting unrelated opinions already loaded. **`--replace-all`** truncates `corpus_opinions` and `match_results` first (full replace for a clean slate or re-ingesting the same dump).
+
+**Corpus:** After schema migration, `corpus_opinions` is **empty** until **bulk ingest** loads the Texas / Florida / California CourtListener subset (default: merge/upsert; optional truncate when using **`--replace-all`**). Each row stores **`us_state`** (`TX`, `FL`, or `CA`) for retrieval scoped to the user’s matter state.
+
+### 10.2 Starting test dataset (canonical snapshot)
+
+The **canonical starting test dataset** for local ingest and integration testing is the CourtListener bulk snapshot **`2026-03-31`**. Use this date for all required §10.1 files so joins and schema references stay aligned.
+
+**Files for snapshot `2026-03-31` (names only; same as §10.1 with the date filled in):**
+
+| File |
+|------|
+| `opinions-2026-03-31.csv.bz2` |
+| `opinion-clusters-2026-03-31.csv.bz2` |
+| `courts-2026-03-31.csv.bz2` |
+| `dockets-2026-03-31.csv.bz2` |
+
+**Optional for the same snapshot:** `citations-2026-03-31.csv.bz2`, `schema-2026-03-31.sql`, `load-bulk-data-2026-03-31.sh` (and `citation-map-2026-03-31.csv.bz2` only if needed).
+
+**Local layout:** Large bulk files are **not committed** (see repository `.gitignore`). Place downloads under `data/sources/courtlistener/` or `data/corpus/` per `data/sources/manifest.txt`. The repo may keep small reference artifacts (e.g. `schema-2026-03-31.sql`, loader shell) under `data/sources/courtlistener/` while multi-GB archives stay local-only.
 
 ---
 
@@ -273,7 +294,7 @@ Later phases may add hybrid lexical + dense retrieval and citation-graph boosts;
 
 1. User enters narrative.  
 2. System uses matter metadata (state, issue type, role) and optional factor extraction.  
-3. **OpenAI** expands the narrative into search terms; **Postgres FTS** retrieves candidates; **reranking** applies heuristics (recency, keyword overlap, precedential hints).  
+3. **OpenAI** expands the narrative into search terms (deterministic fallback when no API key); **Postgres FTS** retrieves candidates using **tiered queries** — full `websearch_to_tsquery`, an OR-style rewrite of significant words (so long narratives are not treated as one giant AND), `issue_type`, then a broad landlord–tenant OR query, then `plainto_tsquery` fallbacks — so sparse corpora still return hits when possible. **Reranking** applies heuristics (recency, keyword overlap, precedential hints).  
 4. **OpenAI** produces summaries, risk panel, and checklist (with guardrails).  
 
 ### 11.2 Ranking weights (starting point)
@@ -293,7 +314,7 @@ Tune in implementation; these are MVP guidance numbers.
 
 ## 12. Minimal data model
 
-The following is the **logical** model implemented in **PostgreSQL** in the Go service (schema and migrations live with `services/api`).
+The following is the **logical** model implemented in **PostgreSQL** in the Go service. **DDL** is versioned under **`migrations/sql/`** at the repository root; apply with **`./migrate.sh`** (or your own `psql` runner), which records basenames in **`schema_migrations`**.
 
 **Case**
 
@@ -322,11 +343,12 @@ The following is the **logical** model implemented in **PostgreSQL** in the Go s
 **MatchResult**
 
 - `matter_id`  
-- `case_id`  
+- `case_id` (Phase 1: CourtListener opinion id as string)  
 - `similarity_score`  
 - `match_reasons`  
 - `binding_status`  
 - `generated_summary`  
+- Optional joined corpus fields for the UI: `case_name`, `court`, `court_id`, `date`, `citation`, `precedential_level`, `opinion_excerpt`, `state`  
 
 ---
 
@@ -337,7 +359,7 @@ The **MVP backend is implemented in Go**: a single service (or small set of Go s
 **Responsibilities**
 
 - **Phase 1 auth:** anonymous matters only (UUID `matter_id`; no accounts or sessions). Later: authentication and session (or token) handling.  
-- CRUD for `QueryMatter` and saved matters; persistence for `MatchResult`  
+- Create and read `QueryMatter`; persist `MatchResult` rows per search; **saved matters in the web UI** use **browser `localStorage` only** (not server-side accounts).  
 - **Persistence:** PostgreSQL via `DATABASE_URL` (see **§21** for dev/deploy wiring).  
 - Orchestration of the retrieval pipeline (section 11): OpenAI query expansion, Postgres FTS, reranking, OpenAI summaries and checklists  
 - **External clients (Phase 1):** **OpenAI** API only for LLM features — **no** CourtListener HTTP API, **no** embedding API in Phase 1; async jobs if needed for long-running search  
@@ -346,6 +368,17 @@ The **MVP backend is implemented in Go**: a single service (or small set of Go s
 
 - Keep retrieval, ranking, and LLM prompting behind clear package boundaries for testing and tuning.  
 - The web UI does not embed business rules that belong in the API; role and state are sent explicitly and enforced server-side where it affects results.  
+
+**Phase 1 HTTP surface (JSON)**
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/health` | Liveness |
+| POST | `/v1/matters` | Create matter (`state` must be `TX` in Phase 1) |
+| GET | `/v1/matters/{matterID}` | Load matter |
+| POST | `/v1/search` | Run search pipeline for a matter (`{ "matter_id": "uuid" }`) |
+| GET | `/v1/matters/{matterID}/matches` | List persisted match rows joined to corpus (for results reload / case list without re-running LLM) |
+| GET | `/v1/opinions/{opinionID}` | Single corpus opinion excerpt and metadata (numeric opinion id) |
 
 **Repository layout**
 
@@ -357,12 +390,16 @@ The **MVP backend is implemented in Go**: a single service (or small set of Go s
 
 Primary views (responsive layout; same flows on phone and desktop):
 
-| View / route | Contents |
-|--------------|----------|
-| **Home / dashboard** | Start new case search; saved matters; subscription status; billing; choose role (if not fixed at account level) |
-| **Describe situation** | Role selector; state dropdown; issue type; text; submit |
-| **Results** | Top risk banner; similar-case cards; action checklist; side-specific cautions; save matter |
-| **Case detail** | Summary; why it matched; key facts; court and citation; binding/persuasive; “what helps landlord” vs “what helps tenant” framing |
+**Phase 1 SPA routes (React Router):**
+
+| Route | Contents |
+|-------|----------|
+| `/` | Home: start a new search; list **saved matters** (localStorage); compact API status |
+| `/describe` | Role; issue type; narrative; submit → creates matter, runs `POST /v1/search`, stores snapshot in localStorage, navigates to results |
+| `/matter/:matterId/results` | Risk banner (when present); expanded terms; checklist; disclaimers; **similar-case cards** (metadata + summary + link); reload uses localStorage snapshot or `GET /v1/matters/{id}` + `GET /v1/matters/{id}/matches` (LLM-only fields may be absent) |
+| `/matter/:matterId/case/:opinionId` | Case detail: corpus excerpt, citation/court/date, binding vs persuasive, optional “why matched” from stored results, short landlord vs tenant framing (non-advice) |
+
+**Later (full SaaS):** subscription status, billing, sign-in, server-side saved workspace — not in Phase 1.
 
 **Account model (typical for SaaS):** Sign up / sign in; organization or individual workspace optional later; API keys only if a future B2B API is offered (not required for MVP).
 
@@ -419,7 +456,7 @@ Every results experience should clearly communicate:
 
 | Phase | Duration (indicative) | Scope |
 |-------|------------------------|--------|
-| **Phase 1** | 4–6 weeks | Web SaaS MVP; **Go** HTTP API + frontend; **one state** (Texas recommended); one issue family: eviction + retaliation + habitability overlap; CourtListener-backed retrieval; manual prompt/ranking tuning |
+| **Phase 1** | 4–6 weeks | Web SaaS MVP; **Go** HTTP API + frontend; **three states** (TX, FL, CA); one issue family: eviction + retaliation + habitability overlap; CourtListener-backed retrieval; manual prompt/ranking tuning |
 | **Phase 2** | 4–6 weeks | Add two more states (FL, CA); ingest CAP-derived corpus into own index; saved matters; subscription paywall; improved reranking |
 | **Phase 3** | TBD | Landlord-specific templates; document upload/extraction; lawyer escalation/referral workflow; exports and reporting |
 

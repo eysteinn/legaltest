@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -15,11 +16,12 @@ import (
 type MatterHandlers struct {
 	Store     *store.MatterStore
 	SearchSvc *search.Service
+	DB        *sql.DB
 }
 
-// NewMatterHandlers wires persistence and search.
-func NewMatterHandlers(st *store.MatterStore, svc *search.Service) *MatterHandlers {
-	return &MatterHandlers{Store: st, SearchSvc: svc}
+// NewMatterHandlers wires persistence, search, and direct DB access for corpus reads.
+func NewMatterHandlers(st *store.MatterStore, svc *search.Service, db *sql.DB) *MatterHandlers {
+	return &MatterHandlers{Store: st, SearchSvc: svc, DB: db}
 }
 
 type createMatterRequest struct {
@@ -50,8 +52,8 @@ func (h *MatterHandlers) CreateMatter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.State = strings.ToUpper(strings.TrimSpace(req.State))
-	if req.State != "TX" {
-		http.Error(w, "phase 1 supports Texas (TX) only", http.StatusBadRequest)
+	if req.State != "TX" && req.State != "FL" && req.State != "CA" {
+		http.Error(w, "state must be TX, FL, or CA", http.StatusBadRequest)
 		return
 	}
 	m := matter.QueryMatter{

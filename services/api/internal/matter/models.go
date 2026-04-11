@@ -39,10 +39,18 @@ type Case struct {
 
 // MatchResult links a matter to a retrieved case with generated content.
 type MatchResult struct {
-	MatterID         string   `json:"matter_id"`
-	CaseID           string   `json:"case_id"`
-	SimilarityScore  float64  `json:"similarity_score"`
-	MatchReasons     []string `json:"match_reasons,omitempty"`
-	BindingStatus    string   `json:"binding_status"`
-	GeneratedSummary string   `json:"generated_summary,omitempty"`
+	MatterID          string   `json:"matter_id"`
+	CaseID            string   `json:"case_id"`
+	SimilarityScore   float64  `json:"similarity_score"`
+	MatchReasons      []string `json:"match_reasons,omitempty"`
+	BindingStatus     string   `json:"binding_status"`
+	GeneratedSummary  string   `json:"generated_summary,omitempty"`
+	CaseName          string   `json:"case_name,omitempty"`
+	Court             string   `json:"court,omitempty"`
+	CourtID           string   `json:"court_id,omitempty"`
+	Date              string   `json:"date,omitempty"`
+	Citation          string   `json:"citation,omitempty"`
+	PrecedentialLevel string   `json:"precedential_level,omitempty"`
+	OpinionExcerpt    string   `json:"opinion_excerpt,omitempty"`
+	State             string   `json:"state,omitempty"`
 }

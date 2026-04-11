@@ -2,6 +2,7 @@ CourtListener (bulk + API references)
   https://www.courtlistener.com/help/api/bulk-data/
   https://com-courtlistener-storage.s3.us-west-2.amazonaws.com/?list-type=2&prefix=bulk-data/
   MVP minimum bulk filenames (same snapshot date): doc/HIGH_LEVEL_DESIGN.md section 10.1
+  Starting test dataset (canonical snapshot 2026-03-31): doc/HIGH_LEVEL_DESIGN.md section 10.2
   Local: data/sources/courtlistener/
     - schema-2026-03-31.sql — PostgreSQL schema for bulk CSV tables (snapshot 2026-03-31)
     - load-bulk-data-2026-03-31.sh — generated loader script for that snapshot

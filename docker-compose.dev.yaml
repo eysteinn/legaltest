@@ -27,6 +27,7 @@ services:
     build:
       context: ./services/api
       dockerfile: Dockerfile.dev
+    restart: unless-stopped
     ports:
       - "8080:8080"
     environment:
