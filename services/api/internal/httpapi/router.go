@@ -26,6 +26,17 @@ func NewRouter(cfg config.Config, mh *handler.MatterHandlers) http.Handler {
 		AllowCredentials: true,
 	}))
 
+	r.Get("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"service": "legal-api",
+			"links": map[string]string{
+				"health": "GET /health",
+				"v1":     "POST /v1/matters, GET /v1/matters/{id}, GET /v1/matters/{id}/matches, POST /v1/search, GET /v1/opinions/{id}",
+			},
+		})
+	})
+
 	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -36,7 +47,9 @@ func NewRouter(cfg config.Config, mh *handler.MatterHandlers) http.Handler {
 
 	r.Route("/v1", func(r chi.Router) {
 		r.Post("/matters", mh.CreateMatter)
+		r.Get("/matters/{matterID}/matches", mh.ListMatches)
 		r.Get("/matters/{matterID}", mh.GetMatter)
+		r.Get("/opinions/{opinionID}", mh.GetOpinion)
 		r.Post("/search", mh.Search)
 	})
 

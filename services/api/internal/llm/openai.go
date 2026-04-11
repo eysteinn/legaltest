@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strings"
 	"unicode"
@@ -14,6 +15,63 @@ import (
 )
 
 var wordCleaner = regexp.MustCompile(`[^a-zA-Z0-9]+`)
+
+// stripMarkdownCodeFence removes optional ``` or ```json ... ``` wrappers.
+func stripMarkdownCodeFence(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	s = strings.TrimPrefix(s, "```")
+	s = strings.TrimPrefix(strings.TrimLeft(s, "\n"), "json")
+	s = strings.TrimLeft(s, "\r\n")
+	if i := strings.LastIndex(s, "```"); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}
+
+// extractJSONObject returns the substring from the first '{' through its matching '}',
+// so markdown or prose around the JSON still parses. Empty if truncated / no object.
+func extractJSONObject(s string) string {
+	s = strings.TrimSpace(s)
+	start := strings.Index(s, "{")
+	if start < 0 {
+		return ""
+	}
+	depth := 0
+	inString := false
+	escape := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escape {
+				escape = false
+				continue
+			}
+			if c == '\\' {
+				escape = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1]
+			}
+		}
+	}
+	return ""
+}
 
 // Client wraps OpenAI Chat Completions for query expansion and result enrichment.
 type Client struct {
@@ -59,22 +117,32 @@ func FallbackTerms(narrative, issueType string) string {
 // ExpandSearchTerms turns a plain-English narrative into keyword/phrase text suitable for Postgres FTS.
 func (c *Client) ExpandSearchTerms(ctx context.Context, narrative, issueType string) (string, error) {
 	if c.api == nil {
+		log.Print("llm: WARNING: OpenAI client not configured (set OPENAI_API_KEY); using lexical FallbackTerms for search expansion instead of the model — retrieval quality may be lower")
 		return FallbackTerms(narrative, issueType), nil
 	}
-	prompt := fmt.Sprintf(`You help search a Texas landlord-tenant case law database. The user issue type is: %s.
-Output a single line of English search keywords and short phrases (space-separated, no quotes, no JSON) that would match relevant court opinions about eviction, retaliation, habitability, repairs, rent, notices, and similar. Do not invent facts. Maximum 40 words.
+	prompt := fmt.Sprintf(`Issue type: %s.
 
 User description:
-%s`, issueType, narrative)
+%s
 
+Produce search terms that would match relevant landlord–tenant court opinions (eviction, retaliation, habitability, repairs, rent, notices, etc.). Do not invent facts. About 40 words or fewer in the search_terms field.`, issueType, narrative)
+
+	expandSchema := expandSearchTermsSchema()
 	resp, err := c.api.CreateChatCompletion(ctx, openai.ChatCompletionRequest{
 		Model: c.model,
 		Messages: []openai.ChatCompletionMessage{
-			{Role: "system", Content: "You output only a single line of search terms."},
+			{Role: "system", Content: "You fill search_terms for the given schema."},
 			{Role: "user", Content: prompt},
 		},
-		Temperature: 0.3,
-		MaxTokens:   120,
+		MaxCompletionTokens: 256,
+		ResponseFormat: &openai.ChatCompletionResponseFormat{
+			Type: openai.ChatCompletionResponseFormatTypeJSONSchema,
+			JSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+				Name:   "expand_search_terms",
+				Schema: expandSchema,
+				Strict: true,
+			},
+		},
 	})
 	if err != nil {
 		return "", err
@@ -82,7 +150,18 @@ User description:
 	if len(resp.Choices) == 0 {
 		return "", errors.New("openai: empty completion")
 	}
-	return strings.TrimSpace(resp.Choices[0].Message.Content), nil
+	raw := strings.TrimSpace(resp.Choices[0].Message.Content)
+	var parsed struct {
+		SearchTerms string `json:"search_terms"`
+	}
+	payload := stripMarkdownCodeFence(raw)
+	if obj := extractJSONObject(payload); obj != "" {
+		payload = obj
+	}
+	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+		return "", fmt.Errorf("parse expand search_terms json: %w", err)
+	}
+	return strings.TrimSpace(parsed.SearchTerms), nil
 }
 
 // Candidate is minimal case context sent to the model for enrichment.
@@ -127,22 +206,26 @@ func (c *Client) EnrichResults(ctx context.Context, narrative string, role matte
 	if err != nil {
 		return nil, err
 	}
-	sys := `You are a legal information assistant for Texas landlord-tenant disputes. You do NOT give legal advice.
-Respond with a single JSON object only, using this shape:
-{"risk_summary": string (2-4 sentences, informational),
- "checklist": [string] (5-10 practical non-advice checklist items),
- "disclaimers": [string] (include that this is not legal advice and laws vary),
- "match_summaries": { "<opinion_id as string>": "2-3 sentence neutral summary of why the case might be relevant" }}
-Do not predict case outcomes. Use neutral language. Opinion ids must match the input candidate opinion_id values as decimal strings.`
+	sys := `You are a legal information assistant for landlord–tenant disputes. You do not give legal advice.
+Fill the response schema using the user JSON. For match_summaries, use one entry per candidate opinion_id (decimal string keys only). Do not predict case outcomes; use neutral language.`
 
+	schema := enrichedSearchResponseSchema()
 	resp, err := c.api.CreateChatCompletion(ctx, openai.ChatCompletionRequest{
 		Model: c.model,
 		Messages: []openai.ChatCompletionMessage{
 			{Role: "system", Content: sys},
 			{Role: "user", Content: string(b)},
 		},
-		Temperature: 0.4,
-		MaxTokens:   2000,
+		MaxCompletionTokens: 8192,
+		ResponseFormat: &openai.ChatCompletionResponseFormat{
+			Type: openai.ChatCompletionResponseFormatTypeJSONSchema,
+			JSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+				Name:        "enriched_search",
+				Description: "Risk panel and per-opinion summaries for retrieved cases",
+				Schema:      schema,
+				Strict:      true,
+			},
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -150,9 +233,26 @@ Do not predict case outcomes. Use neutral language. Opinion ids must match the i
 	if len(resp.Choices) == 0 {
 		return nil, errors.New("openai: empty completion")
 	}
+	choice := resp.Choices[0]
+	raw := strings.TrimSpace(choice.Message.Content)
+	if raw == "" {
+		return nil, fmt.Errorf("openai: empty assistant message (finish_reason=%s)", choice.FinishReason)
+	}
+	payload := stripMarkdownCodeFence(raw)
+	if obj := extractJSONObject(payload); obj != "" {
+		payload = obj
+	}
 	var out EnrichedSearch
-	if err := json.Unmarshal([]byte(resp.Choices[0].Message.Content), &out); err != nil {
-		return nil, fmt.Errorf("parse enriched json: %w", err)
+	if err := json.Unmarshal([]byte(payload), &out); err != nil {
+		if choice.FinishReason == openai.FinishReasonLength {
+			return nil, fmt.Errorf("parse enriched json: output truncated (finish_reason=length); raise MaxCompletionTokens or shorten candidates: %w", err)
+		}
+		const preview = 280
+		snippet := payload
+		if len(snippet) > preview {
+			snippet = snippet[:preview] + "…"
+		}
+		return nil, fmt.Errorf("parse enriched json: %w (finish_reason=%s, content_len=%d, snippet=%q)", err, choice.FinishReason, len(raw), snippet)
 	}
 	if out.MatchSummaries == nil {
 		out.MatchSummaries = map[string]string{}

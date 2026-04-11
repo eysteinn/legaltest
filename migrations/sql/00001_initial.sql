@@ -1,4 +1,4 @@
--- +goose Up
+-- Schema: matters, corpus_opinions (FTS), match_results
 CREATE TABLE matters (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     state TEXT NOT NULL CHECK (state = 'TX'),
@@ -44,8 +44,3 @@ CREATE TABLE match_results (
 );
 
 CREATE INDEX match_results_matter_idx ON match_results (matter_id);
-
--- +goose Down
-DROP TABLE IF EXISTS match_results;
-DROP TABLE IF EXISTS corpus_opinions;
-DROP TABLE IF EXISTS matters;

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/eysteinn/legal/api/internal/config"
 	"github.com/eysteinn/legal/api/internal/handler"
@@ -18,20 +20,17 @@ func main() {
 	if cfg.DatabaseURL == "" {
 		log.Fatal("DATABASE_URL is required")
 	}
-	db, err := store.Open(cfg.DatabaseURL)
+	db, err := store.OpenWithRetry(context.Background(), cfg.DatabaseURL, 30, time.Second)
 	if err != nil {
 		log.Fatalf("database: %v", err)
 	}
 	defer db.Close()
-	if err := store.Migrate(db); err != nil {
-		log.Fatalf("migrate: %v", err)
-	}
 
 	matterStore := &store.MatterStore{DB: db}
 	llmClient := llm.New(cfg.OpenAIAPIKey, cfg.OpenAIModel)
 	searchSvc := &search.Service{DB: db, LLM: llmClient}
 
-	h := httpapi.NewRouter(cfg, handler.NewMatterHandlers(matterStore, searchSvc))
+	h := httpapi.NewRouter(cfg, handler.NewMatterHandlers(matterStore, searchSvc, db))
 
 	log.Printf("api listening on %s (env=%s)", cfg.HTTPAddr, cfg.Env)
 	if err := http.ListenAndServe(cfg.HTTPAddr, h); err != nil {
