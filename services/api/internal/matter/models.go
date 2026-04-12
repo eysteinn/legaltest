@@ -53,4 +53,8 @@ type MatchResult struct {
 	PrecedentialLevel string   `json:"precedential_level,omitempty"`
 	OpinionExcerpt    string   `json:"opinion_excerpt,omitempty"`
 	State             string   `json:"state,omitempty"`
+	// CaseType is the corpus rule-based topic tag (corpus_opinion_labels.case_type), not a court holding.
+	CaseType string `json:"case_type,omitempty"`
+	// ClassificationBasis records which signal won (e.g. fts_landlord_tenant); for transparency / tooling.
+	ClassificationBasis string `json:"classification_basis,omitempty"`
 }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
+import { CaseTypePill } from "@/components/CaseTypePill";
 import type { MatchResult, QueryMatter } from "@/types/api";
 
 export function CaseDetailPage() {
@@ -101,11 +102,20 @@ export function CaseDetailPage() {
                 ? ` · ${opinion.precedential_level}`
                 : ""}
             </p>
-            <span
-              className={`binding-pill binding-${opinion.binding_status === "binding" ? "yes" : "no"}`}
-            >
-              {opinion.binding_status}
-            </span>
+            <div className="case-meta-pills">
+              <CaseTypePill caseType={opinion.case_type} />
+              <span
+                className={`binding-pill binding-${opinion.binding_status === "binding" ? "yes" : "no"}`}
+              >
+                {opinion.binding_status}
+              </span>
+            </div>
+            {opinion.case_type?.trim() && (
+              <p className="muted small" style={{ marginTop: "0.65rem", marginBottom: 0 }}>
+                Topic tag is assigned automatically from the opinion text and court
+                metadata; it is not a court-issued category.
+              </p>
+            )}
           </section>
 
           <section className="card" style={{ marginTop: "1rem" }}>

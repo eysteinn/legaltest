@@ -24,6 +24,10 @@ export type MatchResult = {
   precedential_level?: string;
   opinion_excerpt?: string;
   state?: string;
+  /** Rule-based corpus topic (corpus_opinion_labels), not a court holding */
+  case_type?: string;
+  /** Which classifier signal won (API / power users) */
+  classification_basis?: string;
 };
 
 export type SearchResponse = {

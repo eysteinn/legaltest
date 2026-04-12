@@ -14,6 +14,7 @@ import (
 	"github.com/eysteinn/legal/api/internal/jurisdiction"
 	"github.com/eysteinn/legal/api/internal/llm"
 	"github.com/eysteinn/legal/api/internal/matter"
+	"github.com/eysteinn/legal/api/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -70,6 +71,14 @@ func (s *Service) RunSearch(ctx context.Context, matterID string) (expandedTerms
 	if len(rows) > topK {
 		rows = rows[:topK]
 	}
+	labelIDs := make([]int64, len(rows))
+	for i := range rows {
+		labelIDs[i] = rows[i].ID
+	}
+	labelMap, err := store.OpinionLabelsByIDs(ctx, s.DB, labelIDs)
+	if err != nil {
+		return expandedTerms, nil, nil, fmt.Errorf("opinion labels: %w", err)
+	}
 	if _, err := s.DB.ExecContext(ctx, `DELETE FROM match_results WHERE matter_id = $1`, uid); err != nil {
 		return expandedTerms, nil, nil, fmt.Errorf("clear old results: %w", err)
 	}
@@ -109,21 +118,24 @@ func (s *Service) RunSearch(ctx context.Context, matterID string) (expandedTerms
 			Excerpt:     excerpt,
 			BindingHint: binding,
 		})
+		lbl := labelMap[r.ID]
 		results = append(results, matter.MatchResult{
-			MatterID:          matterID,
-			CaseID:            strconv.FormatInt(r.ID, 10),
-			SimilarityScore:   math.Max(0, 1.0-float64(i)*0.05),
-			MatchReasons:      reasons,
-			BindingStatus:     binding,
-			GeneratedSummary:  "",
-			CaseName:          r.CaseName,
-			Court:             r.CourtShort,
-			CourtID:           r.CourtID,
-			Date:              dateStr,
-			Citation:          cit,
-			PrecedentialLevel: precStr,
-			OpinionExcerpt:    excerpt,
-			State:             r.USState,
+			MatterID:            matterID,
+			CaseID:              strconv.FormatInt(r.ID, 10),
+			SimilarityScore:     math.Max(0, 1.0-float64(i)*0.05),
+			MatchReasons:        reasons,
+			BindingStatus:       binding,
+			GeneratedSummary:    "",
+			CaseName:            r.CaseName,
+			Court:               r.CourtShort,
+			CourtID:             r.CourtID,
+			Date:                dateStr,
+			Citation:            cit,
+			PrecedentialLevel:   precStr,
+			OpinionExcerpt:      excerpt,
+			State:               r.USState,
+			CaseType:            lbl.CaseType,
+			ClassificationBasis: lbl.ClassificationBasis,
 		})
 	}
 	var enrichedPanel *llm.EnrichedSearch

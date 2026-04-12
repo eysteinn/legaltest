@@ -310,6 +310,29 @@ code {
   color: #475569;
 }
 
+.case-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.65rem;
+  margin-top: 0.5rem;
+}
+
+.case-type-pill {
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+.case-type-unknown {
+  background: #f1f5f9;
+  color: #64748b;
+}
+
 .saved-list {
   list-style: none;
   padding: 0;
