@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
+import { CaseTypePill } from "@/components/CaseTypePill";
 import { loadSearchSnapshot } from "@/lib/storage";
 import {
   DEFAULT_DISCLAIMERS,
@@ -168,6 +169,7 @@ export function ResultsPage() {
                         ? m.case_name
                         : `Opinion ${m.case_id}`}
                     </Link>
+                    <CaseTypePill caseType={m.case_type} />
                     <span
                       className={`binding-pill binding-${m.binding_status === "binding" ? "yes" : "no"}`}
                     >
